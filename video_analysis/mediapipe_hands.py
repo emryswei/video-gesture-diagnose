@@ -24,12 +24,21 @@ class MediaPipeAnalysisError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class TrackedHandEvidence:
+    side: str
+    confidence: float | None
+    points: tuple[tuple[float, float, float], ...]
+    bbox: tuple[float, float, float, float]
+
+
+@dataclass(frozen=True)
 class HandFrameEvidence:
     timestamp_sec: float
     detected_hands: int
     mean_extension_score: float | None = None
     mean_tip_spread_ratio: float | None = None
     mean_handedness_confidence: float | None = None
+    hands: tuple[TrackedHandEvidence, ...] = ()
 
     @property
     def finger_shape(self) -> str:
@@ -205,6 +214,7 @@ def _summarize_result(timestamp_sec: float, result) -> HandFrameEvidence:
     extension_scores: list[float] = []
     spread_ratios: list[float] = []
     handedness_scores: list[float] = []
+    tracked_hands: list[TrackedHandEvidence] = []
     for index, normalized_landmarks in enumerate(result.hand_landmarks):
         metric_landmarks = (
             result.hand_world_landmarks[index]
@@ -215,8 +225,41 @@ def _summarize_result(timestamp_sec: float, result) -> HandFrameEvidence:
         spread = fingertip_spread_ratio(normalized_landmarks)
         if spread is not None:
             spread_ratios.append(spread)
-        if index < len(result.handedness) and result.handedness[index]:
-            handedness_scores.append(result.handedness[index][0].score)
+        handedness = (
+            result.handedness[index][0]
+            if index < len(result.handedness) and result.handedness[index]
+            else None
+        )
+        confidence = float(handedness.score) if handedness is not None else None
+        if confidence is not None:
+            handedness_scores.append(confidence)
+        side = "Unknown"
+        if handedness is not None:
+            side = (
+                getattr(handedness, "category_name", None)
+                or getattr(handedness, "display_name", None)
+                or side
+            )
+        points = tuple(
+            (float(point.x), float(point.y), float(point.z))
+            for point in normalized_landmarks
+        )
+        if len(points) == 21:
+            x_values = [point[0] for point in points]
+            y_values = [point[1] for point in points]
+            tracked_hands.append(
+                TrackedHandEvidence(
+                    side=side,
+                    confidence=confidence,
+                    points=points,
+                    bbox=(
+                        min(x_values),
+                        min(y_values),
+                        max(x_values),
+                        max(y_values),
+                    ),
+                )
+            )
 
     return HandFrameEvidence(
         timestamp_sec=timestamp_sec,
@@ -230,4 +273,5 @@ def _summarize_result(timestamp_sec: float, result) -> HandFrameEvidence:
             if handedness_scores
             else None
         ),
+        hands=tuple(tracked_hands),
     )

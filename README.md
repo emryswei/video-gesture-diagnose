@@ -9,6 +9,7 @@ A single-user demo that audits a 15–60 second video against the Hong Kong CHP 
 - `passed`, `failed`, and `uncertain` step results
 - Procedure duration validation against the Hong Kong CHP minimum of 20 seconds
 - Local browser playback with clickable timestamp evidence
+- Synchronized 21-point hand skeletons, fingertip trails, and optional hand ROI
 - 30-minute in-memory result cache for identical video, SOP, and model combinations
 - No source-video persistence; server temporary files are deleted after analysis
 
@@ -34,8 +35,9 @@ ollama pull qwen3-vl:2b-instruct
 The setup script downloads Google's Hand Landmarker model to the ignored local
 `models` directory. MediaPipe supplies finger-shape evidence to Qwen3-VL and
 guards the easily confused palm, interlaced-fingers, dorsum, and backs-of-fingers
-steps. A separate 4 FPS low-resolution pass detects visual transitions so the
-timeline uses action boundaries instead of the edges of broad VLM windows. If
+steps. A separate 12 FPS low-resolution pass preserves timestamped 21-point hand
+landmarks for the playback overlay and detects visual transitions so the timeline
+uses action boundaries instead of the edges of broad VLM windows. If
 the landmarker is unavailable, analysis continues with a warning and VLM-only
 output.
 

@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 from video_analysis.mediapipe_hands import (
     HandFrameEvidence,
+    _summarize_result,
     finger_extension_score,
     is_bent_and_compact,
     is_extended_and_wide,
@@ -38,3 +39,25 @@ def test_landmark_geometry_thresholds_are_explicit():
     assert not is_bent_and_compact(extended)
     assert is_bent_and_compact(bent)
     assert not is_extended_and_wide(bent)
+
+
+def test_media_pipe_summary_preserves_all_21_points_and_roi():
+    landmarks = [
+        SimpleNamespace(x=index / 20, y=(20 - index) / 20, z=index / 100)
+        for index in range(21)
+    ]
+    category = SimpleNamespace(category_name="Left", display_name="", score=0.93)
+    result = SimpleNamespace(
+        hand_landmarks=[landmarks],
+        hand_world_landmarks=[landmarks],
+        handedness=[[category]],
+    )
+
+    evidence = _summarize_result(1.25, result)
+
+    assert len(evidence.hands) == 1
+    assert evidence.hands[0].side == "Left"
+    assert evidence.hands[0].confidence == 0.93
+    assert len(evidence.hands[0].points) == 21
+    assert evidence.hands[0].points[20] == (1.0, 0.0, 0.2)
+    assert evidence.hands[0].bbox == (0.0, 0.0, 1.0, 1.0)

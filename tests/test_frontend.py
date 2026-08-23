@@ -21,3 +21,15 @@ def test_subsecond_cached_analysis_has_a_readable_duration():
     html = INDEX_HTML.read_text(encoding="utf-8")
 
     assert "milliseconds < 1000 ? '<1 s'" in html
+
+
+def test_video_player_includes_landmark_overlay_controls():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+
+    assert 'id="landmark-overlay"' in html
+    assert 'id="show-skeleton"' in html
+    assert 'id="show-trails"' in html
+    assert 'id="show-roi"' in html
+    assert "HAND_CONNECTIONS" in html
+    assert "nearestLandmarkFrame(video.currentTime)" in html
+    assert "requestAnimationFrame(drawLandmarkOverlay)" in html

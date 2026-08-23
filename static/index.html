@@ -83,7 +83,13 @@
     .warning { margin: 7px 0 0; padding: 10px 12px; border-left: 4px solid #d39200; background: #fff9e8; color: #684600; }
     .result-main { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(300px, .85fr); gap: 18px; margin-top: 18px; }
     .evidence-column { min-width: 0; }
-    video { display: block; width: 100%; max-height: 520px; border-radius: 12px; background: #0e141b; }
+    .video-stage { position: relative; width: 100%; overflow: hidden; border-radius: 12px; background: #0e141b; }
+    video { display: block; width: 100%; max-height: 520px; background: #0e141b; }
+    .landmark-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+    .overlay-controls { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; margin-top: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: #fafbfd; }
+    .overlay-toggle { display: inline-flex; gap: 7px; align-items: center; margin: 0; color: var(--ink); font-size: 13px; font-weight: 700; cursor: pointer; }
+    .overlay-toggle input { width: 17px; height: 17px; margin: 0; accent-color: var(--blue); }
+    .landmark-status { margin-left: auto; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
     .timeline { margin-top: 16px; padding: 14px; border: 1px solid var(--line); border-radius: 12px; }
     .timeline h3 { margin-bottom: 12px; font-size: 16px; }
     .track { display: grid; grid-template-columns: 27px 1fr; gap: 8px; align-items: center; margin-top: 7px; }
@@ -185,7 +191,16 @@
 
       <div class="result-main">
         <div class="evidence-column">
-          <video id="analysis-video" controls preload="metadata"></video>
+          <div class="video-stage">
+            <video id="analysis-video" controls preload="metadata"></video>
+            <canvas id="landmark-overlay" class="landmark-overlay" aria-hidden="true"></canvas>
+          </div>
+          <div class="overlay-controls" aria-label="Hand landmark display options">
+            <label class="overlay-toggle"><input id="show-skeleton" type="checkbox" checked>Skeleton</label>
+            <label class="overlay-toggle"><input id="show-trails" type="checkbox" checked>Motion trails</label>
+            <label class="overlay-toggle"><input id="show-roi" type="checkbox">Hand ROI</label>
+            <span id="landmark-status" class="landmark-status">Landmarks unavailable</span>
+          </div>
           <div class="timeline" aria-label="Step timeline">
             <h3>Step timeline</h3>
             <div id="timeline-tracks"></div>
@@ -216,6 +231,12 @@
     const errorBox = document.querySelector('#error');
     const results = document.querySelector('#results');
     const video = document.querySelector('#analysis-video');
+    const landmarkCanvas = document.querySelector('#landmark-overlay');
+    const landmarkContext = landmarkCanvas.getContext('2d');
+    const showSkeleton = document.querySelector('#show-skeleton');
+    const showTrails = document.querySelector('#show-trails');
+    const showRoi = document.querySelector('#show-roi');
+    const landmarkStatus = document.querySelector('#landmark-status');
     let sourceUrl = null;
     let selectedFile = null;
     let analysisResult = null;
@@ -226,6 +247,16 @@
     let analysisElapsedMs = 0;
     let analysisTimerId = null;
     let analysisWasCached = false;
+    let overlayAnimationId = null;
+
+    const HAND_CONNECTIONS = [
+      [0, 1], [1, 2], [2, 3], [3, 4],
+      [0, 5], [5, 6], [6, 7], [7, 8],
+      [5, 9], [9, 10], [10, 11], [11, 12],
+      [9, 13], [13, 14], [14, 15], [15, 16],
+      [13, 17], [17, 18], [18, 19], [19, 20], [0, 17]
+    ];
+    const TRAIL_POINTS = [0, 4, 8, 12, 16, 20];
 
     const STATUS = {
       passed: { symbol: '✓', label: 'Passed' },
@@ -240,6 +271,166 @@
     function releaseSourceUrl() {
       if (sourceUrl) URL.revokeObjectURL(sourceUrl);
       sourceUrl = null;
+    }
+
+    function handColor(side) {
+      return String(side).toLowerCase() === 'left' ? '#55a7ff' : '#4ee09a';
+    }
+
+    function resizeLandmarkCanvas() {
+      const width = landmarkCanvas.clientWidth;
+      const height = landmarkCanvas.clientHeight;
+      if (!width || !height) return false;
+      const ratio = window.devicePixelRatio || 1;
+      const pixelWidth = Math.round(width * ratio);
+      const pixelHeight = Math.round(height * ratio);
+      if (landmarkCanvas.width !== pixelWidth || landmarkCanvas.height !== pixelHeight) {
+        landmarkCanvas.width = pixelWidth;
+        landmarkCanvas.height = pixelHeight;
+      }
+      landmarkContext.setTransform(ratio, 0, 0, ratio, 0, 0);
+      return true;
+    }
+
+    function videoContentBox() {
+      const width = landmarkCanvas.clientWidth;
+      const height = landmarkCanvas.clientHeight;
+      if (!video.videoWidth || !video.videoHeight) return { x: 0, y: 0, width, height };
+      const scale = Math.min(width / video.videoWidth, height / video.videoHeight);
+      const contentWidth = video.videoWidth * scale;
+      const contentHeight = video.videoHeight * scale;
+      return {
+        x: (width - contentWidth) / 2,
+        y: (height - contentHeight) / 2,
+        width: contentWidth,
+        height: contentHeight
+      };
+    }
+
+    function screenPoint(point, box) {
+      return {
+        x: box.x + point.x * box.width,
+        y: box.y + point.y * box.height
+      };
+    }
+
+    function nearestLandmarkFrame(timestamp) {
+      const frames = analysisResult?.landmark_frames ?? [];
+      if (!frames.length) return null;
+      let low = 0;
+      let high = frames.length - 1;
+      while (low < high) {
+        const middle = Math.floor((low + high) / 2);
+        if (frames[middle].timestamp_sec < timestamp) low = middle + 1;
+        else high = middle;
+      }
+      const candidates = [frames[low], frames[Math.max(0, low - 1)]];
+      const nearest = candidates.reduce((best, frame) =>
+        Math.abs(frame.timestamp_sec - timestamp) < Math.abs(best.timestamp_sec - timestamp)
+          ? frame
+          : best
+      );
+      const sampleFps = analysisResult.landmark_sample_fps || 4;
+      return Math.abs(nearest.timestamp_sec - timestamp) <= Math.max(0.35, 1.75 / sampleFps)
+        ? nearest
+        : null;
+    }
+
+    function drawHandTrail(hand, handIndex, box) {
+      const frames = analysisResult?.landmark_frames ?? [];
+      const trailStart = Math.max(0, video.currentTime - 1.2);
+      const trailFrames = frames.filter(frame =>
+        frame.timestamp_sec >= trailStart && frame.timestamp_sec <= video.currentTime + 0.08
+      );
+      const color = handColor(hand.side);
+      TRAIL_POINTS.forEach(pointIndex => {
+        const positions = trailFrames.flatMap(frame => {
+          const tracked = frame.hands.find(item => item.side === hand.side)
+            ?? frame.hands[handIndex];
+          const point = tracked?.points?.[pointIndex];
+          return point ? [{ ...screenPoint(point, box), timestamp: frame.timestamp_sec }] : [];
+        });
+        if (positions.length < 2) return;
+        landmarkContext.beginPath();
+        positions.forEach((point, index) => {
+          if (index === 0) landmarkContext.moveTo(point.x, point.y);
+          else landmarkContext.lineTo(point.x, point.y);
+        });
+        const age = Math.min(1, Math.max(0.25, (positions.at(-1).timestamp - trailStart) / 1.2));
+        landmarkContext.globalAlpha = age * 0.58;
+        landmarkContext.strokeStyle = color;
+        landmarkContext.lineWidth = pointIndex === 0 ? 3 : 2;
+        landmarkContext.stroke();
+      });
+      landmarkContext.globalAlpha = 1;
+    }
+
+    function drawHandSkeleton(hand, box) {
+      const color = handColor(hand.side);
+      const points = hand.points.map(point => screenPoint(point, box));
+      landmarkContext.strokeStyle = color;
+      landmarkContext.lineWidth = 2.2;
+      landmarkContext.globalAlpha = 0.9;
+      HAND_CONNECTIONS.forEach(([start, end]) => {
+        if (!points[start] || !points[end]) return;
+        landmarkContext.beginPath();
+        landmarkContext.moveTo(points[start].x, points[start].y);
+        landmarkContext.lineTo(points[end].x, points[end].y);
+        landmarkContext.stroke();
+      });
+      landmarkContext.fillStyle = '#ffffff';
+      points.forEach((point, index) => {
+        landmarkContext.beginPath();
+        landmarkContext.arc(point.x, point.y, TRAIL_POINTS.includes(index) ? 3.4 : 2.6, 0, Math.PI * 2);
+        landmarkContext.fill();
+        landmarkContext.strokeStyle = color;
+        landmarkContext.lineWidth = 1.6;
+        landmarkContext.stroke();
+      });
+      landmarkContext.globalAlpha = 1;
+    }
+
+    function drawHandRoi(hand, box) {
+      const [left, top, right, bottom] = hand.bbox;
+      const paddingX = (right - left) * 0.12;
+      const paddingY = (bottom - top) * 0.12;
+      const start = screenPoint({ x: left - paddingX, y: top - paddingY }, box);
+      const end = screenPoint({ x: right + paddingX, y: bottom + paddingY }, box);
+      landmarkContext.save();
+      landmarkContext.strokeStyle = handColor(hand.side);
+      landmarkContext.lineWidth = 1.5;
+      landmarkContext.setLineDash([7, 5]);
+      landmarkContext.strokeRect(start.x, start.y, end.x - start.x, end.y - start.y);
+      landmarkContext.restore();
+    }
+
+    function drawLandmarkOverlay() {
+      if (!resizeLandmarkCanvas()) return;
+      landmarkContext.clearRect(0, 0, landmarkCanvas.clientWidth, landmarkCanvas.clientHeight);
+      const frame = nearestLandmarkFrame(video.currentTime);
+      if (!frame) {
+        landmarkStatus.textContent = analysisResult?.landmark_frames?.length
+          ? 'No hands detected at this time'
+          : 'Landmarks unavailable';
+        return;
+      }
+      const box = videoContentBox();
+      frame.hands.forEach((hand, index) => {
+        if (showTrails.checked) drawHandTrail(hand, index, box);
+        if (showSkeleton.checked) drawHandSkeleton(hand, box);
+        if (showRoi.checked) drawHandRoi(hand, box);
+      });
+      landmarkStatus.textContent = `${frame.hands.length} ${frame.hands.length === 1 ? 'hand' : 'hands'} · ${frame.timestamp_sec.toFixed(2)}s`;
+    }
+
+    function startOverlayAnimation() {
+      if (overlayAnimationId != null) cancelAnimationFrame(overlayAnimationId);
+      const renderFrame = () => {
+        drawLandmarkOverlay();
+        if (!video.paused && !video.ended) overlayAnimationId = requestAnimationFrame(renderFrame);
+        else overlayAnimationId = null;
+      };
+      renderFrame();
     }
 
     function formatElapsed(milliseconds) {
@@ -296,6 +487,8 @@
       releaseSourceUrl();
       results.hidden = true;
       progress.hidden = true;
+      analysisResult = null;
+      drawLandmarkOverlay();
       if (selectedFile) {
         sourceUrl = URL.createObjectURL(selectedFile);
         video.src = sourceUrl;
@@ -450,6 +643,7 @@
       renderTimeline(steps, result);
       renderSelectedStep(steps.find(step => step.step_id === selectedStepId));
       results.hidden = false;
+      requestAnimationFrame(drawLandmarkOverlay);
       results.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
 
@@ -544,7 +738,21 @@
       if (!analysisResult) return;
       const percent = Math.min(video.currentTime / analysisResult.source_video_duration_sec * 100, 100);
       document.querySelectorAll('.playhead').forEach(item => { item.style.left = `${percent}%`; });
+      drawLandmarkOverlay();
     });
+
+    video.addEventListener('play', startOverlayAnimation);
+    video.addEventListener('pause', drawLandmarkOverlay);
+    video.addEventListener('seeked', drawLandmarkOverlay);
+    video.addEventListener('loadedmetadata', drawLandmarkOverlay);
+    [showSkeleton, showTrails, showRoi].forEach(control => {
+      control.addEventListener('change', drawLandmarkOverlay);
+    });
+    if ('ResizeObserver' in window) {
+      new ResizeObserver(drawLandmarkOverlay).observe(video);
+    } else {
+      window.addEventListener('resize', drawLandmarkOverlay);
+    }
 
     function renderSelectedStep(step) {
       const host = document.querySelector('#selected-evidence');

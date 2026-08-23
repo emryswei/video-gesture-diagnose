@@ -11,9 +11,10 @@ from video_analysis.analyzer import (
     open_hand_candidate_windows,
     palm_candidate_windows,
     refine_timeline_ranges,
+    serialize_landmark_frames,
     split_frame_segments,
 )
-from video_analysis.mediapipe_hands import HandFrameEvidence
+from video_analysis.mediapipe_hands import HandFrameEvidence, TrackedHandEvidence
 from video_analysis.models import (
     ModelAnalysis,
     ModelSegmentAnalysis,
@@ -42,6 +43,32 @@ def model_result(status: StepStatus = StepStatus.PASSED) -> ModelAnalysis:
             for index, step in enumerate(sop.steps)
         ],
     )
+
+
+def test_landmark_evidence_is_serialized_for_the_result_api():
+    points = tuple((index / 20, index / 40, 0.0) for index in range(21))
+    evidence = [
+        HandFrameEvidence(
+            timestamp_sec=2.5,
+            detected_hands=1,
+            hands=(
+                TrackedHandEvidence(
+                    side="Right",
+                    confidence=0.91,
+                    points=points,
+                    bbox=(0.1, 0.2, 0.8, 0.9),
+                ),
+            ),
+        )
+    ]
+
+    frames = serialize_landmark_frames(evidence)
+
+    assert len(frames) == 1
+    assert frames[0].timestamp_sec == 2.5
+    assert frames[0].hands[0].side == "Right"
+    assert len(frames[0].hands[0].points) == 21
+    assert frames[0].hands[0].bbox == (0.1, 0.2, 0.8, 0.9)
 
 
 def test_all_steps_and_duration_must_pass():
@@ -671,7 +698,7 @@ def test_fast_demo_uses_timeline_landmarks_to_correct_palm_and_interlaced(monkey
     )
 
     def fake_sample_video(_path, *, max_frames, **_kwargs):
-        return timeline if max_frames == 240 else primary
+        return timeline if max_frames == 720 else primary
 
     monkeypatch.setattr(analyzer_module, "sample_video", fake_sample_video)
     monkeypatch.setattr(analyzer_module, "visual_change_boundaries", lambda _frames: [])

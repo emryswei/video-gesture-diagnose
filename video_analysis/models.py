@@ -142,6 +142,24 @@ class StepResult(ModelStepResult):
     step_label: str
 
 
+class HandLandmarkPoint(BaseModel):
+    x: float
+    y: float
+    z: float
+
+
+class TrackedHand(BaseModel):
+    side: str
+    confidence: float | None = Field(default=None, ge=0, le=1)
+    points: list[HandLandmarkPoint] = Field(min_length=21, max_length=21)
+    bbox: tuple[float, float, float, float]
+
+
+class HandLandmarkFrame(BaseModel):
+    timestamp_sec: float = Field(ge=0)
+    hands: list[TrackedHand] = Field(default_factory=list, max_length=2)
+
+
 class AnalysisResult(BaseModel):
     sop_id: str
     standard_version: str
@@ -155,6 +173,8 @@ class AnalysisResult(BaseModel):
     summary: str
     steps: list[StepResult]
     warnings: list[str] = Field(default_factory=list)
+    landmark_sample_fps: float | None = Field(default=None, gt=0)
+    landmark_frames: list[HandLandmarkFrame] = Field(default_factory=list)
 
 
 class AnalysisJob(BaseModel):

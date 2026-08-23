@@ -6,12 +6,15 @@ from typing import Callable
 
 from .models import (
     AnalysisResult,
+    HandLandmarkFrame,
+    HandLandmarkPoint,
     ModelAnalysis,
     ModelSegmentAnalysis,
     ModelStepResult,
     SOPDefinition,
     StepResult,
     StepStatus,
+    TrackedHand,
 )
 from .mediapipe_hands import (
     HandFrameEvidence,
@@ -32,6 +35,30 @@ from .vlm import OpenAICompatibleVLM
 
 
 ProgressCallback = Callable[[int, str, str, bool], None]
+
+
+def serialize_landmark_frames(
+    evidence: list[HandFrameEvidence],
+) -> list[HandLandmarkFrame]:
+    return [
+        HandLandmarkFrame(
+            timestamp_sec=item.timestamp_sec,
+            hands=[
+                TrackedHand(
+                    side=hand.side,
+                    confidence=hand.confidence,
+                    points=[
+                        HandLandmarkPoint(x=x, y=y, z=z)
+                        for x, y, z in hand.points
+                    ],
+                    bbox=hand.bbox,
+                )
+                for hand in item.hands
+            ],
+        )
+        for item in evidence
+        if item.hands
+    ]
 
 
 def apply_landmark_guard(
@@ -647,8 +674,8 @@ class VideoAnalyzer:
             "MODEL_TARGETED_RECHECKS",
             "false",
         ).lower() in {"1", "true", "yes"}
-        self.timeline_sample_fps = float(os.getenv("TIMELINE_SAMPLE_FPS", "4"))
-        self.timeline_max_frames = int(os.getenv("TIMELINE_MAX_FRAMES", "240"))
+        self.timeline_sample_fps = float(os.getenv("TIMELINE_SAMPLE_FPS", "12"))
+        self.timeline_max_frames = int(os.getenv("TIMELINE_MAX_FRAMES", "720"))
         self.timeline_max_image_edge = int(
             os.getenv("TIMELINE_MAX_IMAGE_EDGE", "320")
         )
@@ -704,6 +731,7 @@ class VideoAnalyzer:
         mediapipe_warning: str | None = None
         hand_evidence_by_timestamp: dict[float, HandFrameEvidence] = {}
         timeline_frames: list[SampledFrame] = []
+        timeline_evidence: list[HandFrameEvidence] = []
         timeline_evidence_by_timestamp: dict[float, HandFrameEvidence] = {}
         timeline_boundaries: list[VisualBoundary] = []
         set_frame_evidence = getattr(vlm, "set_frame_evidence", None)
@@ -922,6 +950,13 @@ class VideoAnalyzer:
                 False,
             )
         result = finalize_result(model_result, sop, sampled.duration_sec)
+        if timeline_evidence:
+            result = result.model_copy(
+                update={
+                    "landmark_sample_fps": self.timeline_sample_fps,
+                    "landmark_frames": serialize_landmark_frames(timeline_evidence),
+                }
+            )
         if mediapipe_warning:
             result = result.model_copy(
                 update={"warnings": [*result.warnings, mediapipe_warning]}
