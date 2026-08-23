@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .diagnostics/
+.cache/
 .venv/
 .env
 *.mp4

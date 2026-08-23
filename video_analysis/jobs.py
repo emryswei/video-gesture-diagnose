@@ -41,11 +41,19 @@ class JobManager:
         analyzer: Analyzer,
         retention_minutes: int = 30,
         model_estimated_seconds: float | None = None,
+        result_cache_dir: Path | None = None,
     ) -> None:
         self._analyzer = analyzer
         self._retention = timedelta(minutes=retention_minutes)
         self._jobs: dict[str, AnalysisJob] = {}
-        self._result_cache: dict[str, tuple[datetime, AnalysisResult]] = {}
+        self._result_cache: dict[str, AnalysisResult] = {}
+        configured_cache_dir = os.getenv("RESULT_CACHE_DIR")
+        self._result_cache_dir = result_cache_dir or (
+            Path(configured_cache_dir)
+            if configured_cache_dir
+            else Path(__file__).resolve().parents[1] / ".cache" / "analysis-results"
+        )
+        self._result_cache_dir.mkdir(parents=True, exist_ok=True)
         self._active_id: str | None = None
         self._lock = asyncio.Lock()
         self._tasks: set[asyncio.Task[None]] = set()
@@ -109,13 +117,6 @@ class JobManager:
         ]
         for job_id in expired:
             self._jobs.pop(job_id, None)
-        expired_cache_keys = [
-            key for key, (expires_at, _) in self._result_cache.items()
-            if expires_at <= now
-        ]
-        for key in expired_cache_keys:
-            self._result_cache.pop(key, None)
-
     @staticmethod
     def _cache_key(video_path: Path, sop: SOPDefinition, model_name: str) -> str:
         digest = hashlib.sha256()
@@ -128,13 +129,27 @@ class JobManager:
 
     def _get_cached_result(self, cache_key: str) -> AnalysisResult | None:
         cached = self._result_cache.get(cache_key)
-        if cached is None:
+        if cached is not None:
+            return cached.model_copy(deep=True)
+
+        cache_path = self._result_cache_dir / f"{cache_key}.json"
+        try:
+            result = AnalysisResult.model_validate_json(cache_path.read_text("utf-8"))
+        except (OSError, ValueError):
             return None
-        expires_at, result = cached
-        if expires_at <= datetime.now(timezone.utc):
-            self._result_cache.pop(cache_key, None)
-            return None
+        self._result_cache[cache_key] = result
         return result.model_copy(deep=True)
+
+    def _store_cached_result(self, cache_key: str, result: AnalysisResult) -> None:
+        cached_result = result.model_copy(deep=True)
+        self._result_cache[cache_key] = cached_result
+        cache_path = self._result_cache_dir / f"{cache_key}.json"
+        temp_path = cache_path.with_suffix(f".{uuid4().hex}.tmp")
+        try:
+            temp_path.write_text(cached_result.model_dump_json(), encoding="utf-8")
+            temp_path.replace(cache_path)
+        finally:
+            temp_path.unlink(missing_ok=True)
 
     async def _run(
         self,
@@ -196,10 +211,7 @@ class JobManager:
                     self._advance_estimated_progress(analysis_id, analysis_task)
                 )
                 job.result = await analysis_task
-                self._result_cache[cache_key] = (
-                    datetime.now(timezone.utc) + self._retention,
-                    job.result.model_copy(deep=True),
-                )
+                self._store_cached_result(cache_key, job.result)
                 self._apply_progress(
                     analysis_id,
                     100,

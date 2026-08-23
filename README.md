@@ -10,7 +10,7 @@ A single-user demo that audits a 15–60 second video against the Hong Kong CHP 
 - Procedure duration validation against the Hong Kong CHP minimum of 20 seconds
 - Local browser playback with clickable timestamp evidence
 - Synchronized 21-point hand skeletons, fingertip trails, and optional hand ROI
-- 30-minute in-memory result cache for identical video, SOP, and model combinations
+- Permanent local result cache for identical video, SOP, and model combinations
 - No source-video persistence; server temporary files are deleted after analysis
 
 ## Requirements
@@ -53,8 +53,8 @@ environment settings.
 Fast Demo mode reduces repeated image processing with 24 smaller frames and no
 window overlap. CPU inference remains
 slower than GPU inference, but avoids the unstable experimental Vulkan path on the
-installed AMD driver. Repeating an identical analysis within 30 minutes returns the
-cached result without running the model again.
+installed AMD driver. Repeating an identical analysis returns the permanently cached
+local result without running the model again, including after restarting the app.
 
 Open <http://127.0.0.1:8000>.
 
@@ -101,7 +101,7 @@ Poll the returned ID:
 curl.exe http://127.0.0.1:8000/api/analyses/ANALYSIS_ID
 ```
 
-Only one job may be `queued` or `analyzing`. A concurrent create request returns HTTP 409. Completed results and matching cache entries remain in memory for 30 minutes; expired or server-lost IDs return HTTP 410. Cached jobs return `cache_hit: true`.
+Only one job may be `queued` or `analyzing`. A concurrent create request returns HTTP 409. Job IDs remain available in memory for 30 minutes, while reusable results are stored permanently under `.cache/analysis-results`; expired or server-lost IDs return HTTP 410. Cached jobs return `cache_hit: true`. Source videos are never stored in the cache.
 
 ## Tests
 

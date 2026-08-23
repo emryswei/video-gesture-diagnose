@@ -45,7 +45,7 @@ def test_only_one_job_can_be_active_and_temp_file_is_deleted(tmp_path):
     async def scenario():
         sop = load_sop()
         analyzer = SlowFakeAnalyzer()
-        manager = JobManager(analyzer)
+        manager = JobManager(analyzer, result_cache_dir=tmp_path / "cache")
         first_video = tmp_path / "first.mp4"
         first_video.write_bytes(b"temporary")
         second_video = tmp_path / "second.mp4"
@@ -87,7 +87,7 @@ def test_identical_video_uses_cached_result(tmp_path):
     async def scenario():
         sop = load_sop()
         analyzer = SlowFakeAnalyzer()
-        manager = JobManager(analyzer)
+        manager = JobManager(analyzer, result_cache_dir=tmp_path / "cache")
 
         async def submit_and_wait(path: Path):
             job = await manager.submit(path, sop, "qwen3-vl:2b-instruct")
@@ -111,5 +111,39 @@ def test_identical_video_uses_cached_result(tmp_path):
         assert second.progress_message == "Analysis loaded from cache."
         assert analyzer.calls == 1
         assert not second_video.exists()
+
+    asyncio.run(scenario())
+
+
+def test_cached_result_survives_job_manager_restart(tmp_path):
+    async def scenario():
+        sop = load_sop()
+        cache_dir = tmp_path / "cache"
+        first_analyzer = SlowFakeAnalyzer()
+        first_manager = JobManager(first_analyzer, result_cache_dir=cache_dir)
+
+        async def submit_and_wait(manager: JobManager, path: Path):
+            job = await manager.submit(path, sop, "qwen3-vl:2b-instruct")
+            for _ in range(50):
+                current = await manager.get(job.analysis_id)
+                if current and current.status == JobStatus.SUCCEEDED:
+                    return current
+                await asyncio.sleep(0.01)
+            raise AssertionError("Analysis did not complete")
+
+        first_video = tmp_path / "first.mp4"
+        first_video.write_bytes(b"persistent video content")
+        first = await submit_and_wait(first_manager, first_video)
+
+        second_analyzer = SlowFakeAnalyzer()
+        restarted_manager = JobManager(second_analyzer, result_cache_dir=cache_dir)
+        second_video = tmp_path / "second.mp4"
+        second_video.write_bytes(b"persistent video content")
+        second = await submit_and_wait(restarted_manager, second_video)
+
+        assert first.cache_hit is False
+        assert second.cache_hit is True
+        assert second_analyzer.calls == 0
+        assert len(list(cache_dir.glob("*.json"))) == 1
 
     asyncio.run(scenario())
