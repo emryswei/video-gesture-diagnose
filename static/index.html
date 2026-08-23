@@ -406,7 +406,13 @@
 
     function drawLandmarkOverlay() {
       if (!resizeLandmarkCanvas()) return;
+      landmarkContext.globalAlpha = 1;
+      landmarkContext.globalCompositeOperation = 'source-over';
       landmarkContext.clearRect(0, 0, landmarkCanvas.clientWidth, landmarkCanvas.clientHeight);
+      const box = videoContentBox();
+      if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+        landmarkContext.drawImage(video, box.x, box.y, box.width, box.height);
+      }
       const frame = nearestLandmarkFrame(video.currentTime);
       if (!frame) {
         landmarkStatus.textContent = analysisResult?.landmark_frames?.length
@@ -414,7 +420,6 @@
           : 'Landmarks unavailable';
         return;
       }
-      const box = videoContentBox();
       frame.hands.forEach((hand, index) => {
         if (showTrails.checked) drawHandTrail(hand, index, box);
         if (showSkeleton.checked) drawHandSkeleton(hand, box);

@@ -33,3 +33,15 @@ def test_video_player_includes_landmark_overlay_controls():
     assert "HAND_CONNECTIONS" in html
     assert "nearestLandmarkFrame(video.currentTime)" in html
     assert "requestAnimationFrame(drawLandmarkOverlay)" in html
+
+
+def test_landmark_canvas_composites_the_original_video_before_the_overlay():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    draw_handler = html.split("function drawLandmarkOverlay()", 1)[1].split(
+        "function startOverlayAnimation()", 1
+    )[0]
+
+    assert "landmarkContext.drawImage(video" in draw_handler
+    assert draw_handler.index("landmarkContext.drawImage(video") < draw_handler.index(
+        "drawHandSkeleton(hand, box)"
+    )
