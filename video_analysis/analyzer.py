@@ -16,6 +16,7 @@ from .models import (
     StepStatus,
     TrackedHand,
 )
+from .trajectory import TrajectoryEvidence, summarize_trajectory, window_key
 from .mediapipe_hands import (
     HandFrameEvidence,
     MediaPipeAnalysisError,
@@ -35,6 +36,41 @@ from .vlm import OpenAICompatibleVLM
 
 
 ProgressCallback = Callable[[int, str, str, bool], None]
+
+
+def apply_trajectory_guard(
+    result: ModelSegmentAnalysis,
+    evidence: TrajectoryEvidence,
+    sop: SOPDefinition,
+) -> ModelSegmentAnalysis:
+    if result.step_id is None or result.status != StepStatus.PASSED:
+        return result
+    step = next((item for item in sop.steps if item.id == result.step_id), None)
+    if step is None or step.id == "apply_product" or not evidence.reliable:
+        return result
+    if (
+        evidence.motion_pattern == "mostly_static"
+        and evidence.normalized_speed < 0.08
+        and evidence.end_sec - evidence.start_sec >= 0.75
+    ):
+        return result.model_copy(
+            update={
+                "step_id": None,
+                "status": StepStatus.UNCERTAIN,
+                "start_sec": None,
+                "end_sec": None,
+                "observation": (
+                    "Hand landmarks were clear, but the trajectory contained too little "
+                    "motion to confirm a rubbing action."
+                ),
+            }
+        )
+    motion = evidence.motion_pattern.replace("_", " ")
+    observation = (
+        f"{result.observation} Trajectory support: {motion}; approximately "
+        f"{evidence.estimated_repetitions} repeated cycle(s)."
+    )
+    return result.model_copy(update={"observation": observation[:1000]})
 
 
 def serialize_landmark_frames(
@@ -100,8 +136,9 @@ def apply_landmark_guard(
         )
     if (
         allow_dorsum_relabel
-        and len(evidence) >= 3
+        and len(evidence) >= 2
         and all(is_extended_and_open(item) for item in evidence)
+        and (result.step_id == "backs_of_fingers" or len(evidence) >= 3)
         and result.step_id
         in {
             "palm_to_palm",
@@ -324,6 +361,27 @@ def split_frame_segments(
     if starts[-1] != final_start:
         starts.append(final_start)
     return [frames[index : index + target_size] for index in starts]
+
+
+def representative_frames_in_range(
+    frames: list[SampledFrame],
+    start_sec: float,
+    end_sec: float,
+    *,
+    max_frames: int = 4,
+) -> list[SampledFrame]:
+    candidates = [
+        frame
+        for frame in frames
+        if start_sec - 0.6 <= frame.timestamp_sec <= end_sec + 0.6
+    ]
+    if len(candidates) <= max_frames:
+        return candidates
+    indices = [
+        round(index * (len(candidates) - 1) / (max_frames - 1))
+        for index in range(max_frames)
+    ]
+    return [candidates[index] for index in indices]
 
 
 def _candidate_with_center_in_segment(
@@ -794,6 +852,26 @@ class VideoAnalyzer:
             self.frames_per_segment,
             self.segment_overlap,
         )
+        trajectory_by_window: dict[tuple[float, float], TrajectoryEvidence] = {}
+        if timeline_evidence:
+            trajectory_by_window = {
+                window_key(segment[0].timestamp_sec, segment[-1].timestamp_sec): (
+                    summarize_trajectory(
+                        timeline_evidence,
+                        segment[0].timestamp_sec,
+                        segment[-1].timestamp_sec,
+                    )
+                )
+                for segment in segments
+            }
+            set_window_evidence = getattr(vlm, "set_window_evidence", None)
+            if callable(set_window_evidence):
+                set_window_evidence(
+                    {
+                        key: value.to_prompt_text()
+                        for key, value in trajectory_by_window.items()
+                    }
+                )
         segment_results: list[ModelSegmentAnalysis] = []
         legacy_results: list[ModelAnalysis] = []
         timeline_palm_candidates = palm_candidate_windows(
@@ -805,6 +883,9 @@ class VideoAnalyzer:
             timeline_evidence_by_timestamp,
         )
         classify_segment = getattr(vlm, "analyze_segment", None)
+        segment_records: list[
+            tuple[int, list[SampledFrame], ModelSegmentAnalysis, ModelSegmentAnalysis]
+        ] = []
         for index, segment in enumerate(segments, start=1):
             if progress_callback:
                 progress_callback(
@@ -814,7 +895,8 @@ class VideoAnalyzer:
                     True,
                 )
             if callable(classify_segment):
-                classification = classify_segment(segment, sop)
+                raw_classification = classify_segment(segment, sop)
+                classification = raw_classification
                 if hand_evidence_by_timestamp:
                     segment_evidence = [
                         hand_evidence_by_timestamp[round(frame.timestamp_sec, 3)]
@@ -823,6 +905,7 @@ class VideoAnalyzer:
                     classification = apply_landmark_guard(
                         classification,
                         segment_evidence,
+                        allow_dorsum_relabel=True,
                     )
                     palm_candidate = _candidate_with_center_in_segment(
                         timeline_palm_candidates,
@@ -854,9 +937,76 @@ class VideoAnalyzer:
                             ],
                             allow_interlaced_relabel=True,
                         )
+                trajectory = trajectory_by_window.get(
+                    window_key(segment[0].timestamp_sec, segment[-1].timestamp_sec)
+                )
+                if trajectory is not None:
+                    classification = apply_trajectory_guard(
+                        classification,
+                        trajectory,
+                        sop,
+                    )
                 segment_results.append(classification)
+                segment_records.append(
+                    (
+                        len(segment_results) - 1,
+                        segment,
+                        raw_classification,
+                        classification,
+                    )
+                )
             else:
                 legacy_results.append(vlm.analyze(segment, sop))
+        targeted_classifier = getattr(vlm, "analyze_targeted_segment", None)
+        detected_step_ids = {
+            item.step_id
+            for item in segment_results
+            if item.step_id is not None and item.status == StepStatus.PASSED
+        }
+        if (
+            callable(targeted_classifier)
+            and "fingertips_in_palm" not in detected_step_ids
+        ):
+            candidates = [
+                record
+                for record in segment_records
+                if record[2].step_id == "wrists"
+                or (
+                    record[2].step_id == "backs_of_fingers"
+                    and record[3].step_id is None
+                )
+            ]
+            candidates.sort(key=lambda record: record[1][0].timestamp_sec)
+            for result_index, segment, raw_classification, _ in candidates[:3]:
+                recheck_frames = representative_frames_in_range(
+                    timeline_frames or sampled.frames,
+                    segment[0].timestamp_sec,
+                    segment[-1].timestamp_sec,
+                )
+                if len(recheck_frames) < 2:
+                    recheck_frames = segment
+                target_step_ids = (
+                    "fingertips_in_palm",
+                    raw_classification.step_id or "wrists",
+                )
+                rechecked = targeted_classifier(
+                    recheck_frames,
+                    sop,
+                    target_step_ids,
+                )
+                if (
+                    rechecked.step_id == "fingertips_in_palm"
+                    and rechecked.status == StepStatus.PASSED
+                ):
+                    segment_results[result_index] = rechecked.model_copy(
+                        update={
+                            "observation": (
+                                f"{rechecked.observation} Resolved by a targeted "
+                                "fingertip-versus-wrist recheck."
+                            )
+                        }
+                    )
+                    break
         if (
             callable(classify_segment)
             and hand_evidence_by_timestamp
@@ -917,19 +1067,35 @@ class VideoAnalyzer:
                             ),
                             True,
                         )
+                    trajectory = summarize_trajectory(
+                        timeline_evidence,
+                        pair[0].timestamp_sec,
+                        pair[-1].timestamp_sec,
+                    )
+                    set_window_evidence = getattr(vlm, "set_window_evidence", None)
+                    if callable(set_window_evidence):
+                        set_window_evidence(
+                            {
+                                window_key(
+                                    pair[0].timestamp_sec,
+                                    pair[-1].timestamp_sec,
+                                ): trajectory.to_prompt_text()
+                            }
+                        )
                     classification = classify_segment(pair, sop)
                     pair_evidence = [
                         candidate_evidence[round(frame.timestamp_sec, 3)]
                         for frame in pair
                     ]
+                    classification = apply_landmark_guard(
+                        classification,
+                        pair_evidence,
+                        allow_interlaced_relabel=guard_kind == "interlaced",
+                        allow_dorsum_relabel=guard_kind == "dorsum",
+                        allow_palm_range=guard_kind == "palm",
+                    )
                     segment_results.append(
-                        apply_landmark_guard(
-                            classification,
-                            pair_evidence,
-                            allow_interlaced_relabel=guard_kind == "interlaced",
-                            allow_dorsum_relabel=guard_kind == "dorsum",
-                            allow_palm_range=guard_kind == "palm",
-                        )
+                        apply_trajectory_guard(classification, trajectory, sop)
                     )
         model_result = (
             merge_segment_classifications(segment_results, sop)

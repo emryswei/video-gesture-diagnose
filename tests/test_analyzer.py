@@ -4,6 +4,7 @@ import video_analysis.analyzer as analyzer_module
 from video_analysis.analyzer import (
     VideoAnalyzer,
     apply_landmark_guard,
+    apply_trajectory_guard,
     backs_candidate_pairs,
     finalize_result,
     merge_segment_analyses,
@@ -22,6 +23,7 @@ from video_analysis.models import (
     StepStatus,
 )
 from video_analysis.sop import load_sop
+from video_analysis.trajectory import TrajectoryEvidence
 from video_analysis.video import SampledFrame, SampledVideo, VisualBoundary
 
 
@@ -69,6 +71,63 @@ def test_landmark_evidence_is_serialized_for_the_result_api():
     assert frames[0].hands[0].side == "Right"
     assert len(frames[0].hands[0].points) == 21
     assert frames[0].hands[0].bbox == (0.1, 0.2, 0.8, 0.9)
+
+
+def test_trajectory_guard_rejects_a_clear_but_static_rubbing_window():
+    classification = ModelSegmentAnalysis(
+        step_id="thumbs",
+        status=StepStatus.PASSED,
+        confidence=0.9,
+        start_sec=20,
+        end_sec=22,
+        observation="A clasped thumb is visible.",
+    )
+    trajectory = TrajectoryEvidence(
+        start_sec=20,
+        end_sec=22,
+        sample_count=24,
+        hand_visibility_ratio=1,
+        two_hand_visibility_ratio=0.9,
+        motion_pattern="mostly_static",
+        estimated_repetitions=0,
+        normalized_speed=0.01,
+        rotation_cycles=0,
+        mean_hand_distance=0.4,
+    )
+
+    result = apply_trajectory_guard(classification, trajectory, load_sop())
+
+    assert result.step_id is None
+    assert result.status == StepStatus.UNCERTAIN
+    assert result.start_sec is None
+
+
+def test_trajectory_guard_keeps_motion_and_adds_explainable_evidence():
+    classification = ModelSegmentAnalysis(
+        step_id="palm_to_palm",
+        status=StepStatus.PASSED,
+        confidence=0.9,
+        start_sec=10,
+        end_sec=12,
+        observation="Facing palms are visible.",
+    )
+    trajectory = TrajectoryEvidence(
+        start_sec=10,
+        end_sec=12,
+        sample_count=24,
+        hand_visibility_ratio=1,
+        two_hand_visibility_ratio=0.8,
+        motion_pattern="back_and_forth",
+        estimated_repetitions=3,
+        normalized_speed=1.2,
+        rotation_cycles=0.1,
+        mean_hand_distance=0.5,
+    )
+
+    result = apply_trajectory_guard(classification, trajectory, load_sop())
+
+    assert result.status == StepStatus.PASSED
+    assert "approximately 3 repeated cycle(s)" in result.observation
 
 
 def test_all_steps_and_duration_must_pass():
@@ -393,6 +452,30 @@ def test_landmark_guard_changes_open_fingers_from_backs_to_dorsum():
     assert guarded.step_id == "palm_over_dorsum"
     assert guarded.start_sec == 16.2
     assert guarded.end_sec == 20.9
+
+
+def test_landmark_guard_recovers_dorsum_from_a_two_frame_fast_demo_window():
+    classification = ModelSegmentAnalysis(
+        step_id="backs_of_fingers",
+        status=StepStatus.PASSED,
+        confidence=0.95,
+        start_sec=17.5,
+        end_sec=19.5,
+        observation="Model confused the hand dorsum with finger backs.",
+    )
+    evidence = [
+        HandFrameEvidence(17.5, 1, 0.78, 0.62, 0.9),
+        HandFrameEvidence(19.5, 1, 0.76, 0.55, 0.9),
+    ]
+
+    guarded = apply_landmark_guard(
+        classification,
+        evidence,
+        allow_dorsum_relabel=True,
+    )
+
+    assert guarded.step_id == "palm_over_dorsum"
+    assert guarded.status == StepStatus.PASSED
 
 
 def test_landmark_guard_changes_confused_interlaced_to_dorsum():
@@ -761,3 +844,106 @@ def test_fast_demo_uses_timeline_landmarks_to_correct_palm_and_interlaced(monkey
     assert by_id["palms_fingers_interlaced"].status == StepStatus.PASSED
     assert by_id["palms_fingers_interlaced"].start_sec == 21.6
     assert by_id["palms_fingers_interlaced"].end_sec == 21.8
+
+
+def test_fast_demo_rechecks_confused_fingertips_and_wrists(monkeypatch):
+    sop = load_sop()
+    primary = SampledVideo(
+        duration_sec=48,
+        frames=[
+            SampledFrame(17.5, b"jpeg"),
+            SampledFrame(19.5, b"jpeg"),
+            SampledFrame(38.1, b"jpeg"),
+            SampledFrame(40.1, b"jpeg"),
+            SampledFrame(44.3, b"jpeg"),
+            SampledFrame(46.3, b"jpeg"),
+        ],
+    )
+    timeline = SampledVideo(
+        duration_sec=48,
+        frames=[
+            SampledFrame(timestamp / 10, b"jpeg")
+            for timestamp in range(170, 201)
+        ]
+        + [
+            SampledFrame(timestamp / 10, b"jpeg")
+            for timestamp in range(380, 407)
+        ]
+        + [
+            SampledFrame(timestamp / 10, b"jpeg")
+            for timestamp in range(440, 467)
+        ],
+    )
+
+    def fake_sample_video(_path, *, max_frames, **_kwargs):
+        return timeline if max_frames == 720 else primary
+
+    monkeypatch.setattr(analyzer_module, "sample_video", fake_sample_video)
+    monkeypatch.setattr(analyzer_module, "visual_change_boundaries", lambda _frames: [])
+    monkeypatch.setenv("VIDEO_MAX_FRAMES", "24")
+    monkeypatch.setenv("MODEL_FRAMES_PER_SEGMENT", "2")
+    monkeypatch.setenv("MODEL_SEGMENT_OVERLAP_FRAMES", "0")
+    monkeypatch.setenv("MODEL_TARGETED_RECHECKS", "false")
+
+    class FakeHandAnalyzer:
+        def analyze(self, frames):
+            return [
+                HandFrameEvidence(
+                    frame.timestamp_sec,
+                    1,
+                    0.78 if frame.timestamp_sec < 25 else 0.7,
+                    0.55 if frame.timestamp_sec < 25 else 0.42,
+                    0.9,
+                )
+                for frame in frames
+            ]
+
+    class ConfusedVLM:
+        model_name = "qwen3-vl:2b-instruct"
+
+        def __init__(self):
+            self.targeted_calls = []
+
+        def set_frame_evidence(self, _evidence):
+            pass
+
+        def analyze_segment(self, frames, _definition):
+            step_id = "wrists" if frames[0].timestamp_sec >= 44 else "backs_of_fingers"
+            return ModelSegmentAnalysis(
+                step_id=step_id,
+                status=StepStatus.PASSED,
+                confidence=0.95,
+                start_sec=frames[0].timestamp_sec,
+                end_sec=frames[-1].timestamp_sec,
+                observation="Confused initial classification.",
+            )
+
+        def analyze_targeted_segment(self, frames, _definition, target_step_ids):
+            self.targeted_calls.append((frames, target_step_ids))
+            start = frames[0].timestamp_sec
+            if start < 25:
+                step_id = "palm_over_dorsum"
+            elif start < 43:
+                step_id = "fingertips_in_palm"
+            else:
+                step_id = "wrists"
+            return ModelSegmentAnalysis(
+                step_id=step_id,
+                status=StepStatus.PASSED,
+                confidence=0.9,
+                start_sec=frames[0].timestamp_sec,
+                end_sec=frames[-1].timestamp_sec,
+                observation="Targeted comparison resolved the gesture.",
+            )
+
+    vlm = ConfusedVLM()
+    analyzer = VideoAnalyzer(vlm=vlm, hand_analyzer=FakeHandAnalyzer())
+
+    result = analyzer.analyze(Path("video.mp4"), sop)
+    by_id = {step.step_id: step for step in result.steps}
+
+    assert by_id["palm_over_dorsum"].status == StepStatus.PASSED
+    assert by_id["fingertips_in_palm"].status == StepStatus.PASSED
+    assert by_id["wrists"].status == StepStatus.PASSED
+    assert by_id["fingertips_in_palm"].end_sec < by_id["wrists"].start_sec
+    assert vlm.targeted_calls

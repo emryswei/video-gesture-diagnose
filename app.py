@@ -7,7 +7,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, File, Form, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -124,6 +124,7 @@ async def create_analysis(
     video: UploadFile = File(...),
     sop_id: str = Form("hk_chp_handrub"),
     model_name: str = Form(os.getenv("MODEL_NAME", "qwen3-vl:4b-instruct")),
+    force_reanalyze: bool = Form(False),
 ):
     jobs: JobManager = app.state.jobs
     if await jobs.has_active_job():
@@ -166,7 +167,12 @@ async def create_analysis(
         if total == 0:
             raise APIError(400, "empty_video", "The uploaded video is empty.")
         try:
-            job = await jobs.submit(temp_path, sop, model_name)
+            job = await jobs.submit(
+                temp_path,
+                sop,
+                model_name,
+                force_reanalyze=force_reanalyze,
+            )
         except AnalysisInProgress as exc:
             raise APIError(
                 409,
@@ -202,3 +208,10 @@ async def get_analysis(analysis_id: str) -> AnalysisJob:
             "Analysis expired; please run it again.",
         )
     return job
+
+
+@app.post("/api/analyses/{analysis_id}/cancel", status_code=204)
+async def cancel_analysis(analysis_id: str) -> Response:
+    jobs: JobManager = app.state.jobs
+    await jobs.cancel(analysis_id)
+    return Response(status_code=204)

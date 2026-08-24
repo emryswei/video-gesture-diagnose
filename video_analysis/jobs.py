@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import threading
 import time
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
@@ -35,6 +36,10 @@ class AnalysisInProgress(RuntimeError):
     pass
 
 
+class AnalysisCancelled(RuntimeError):
+    pass
+
+
 class JobManager:
     def __init__(
         self,
@@ -57,6 +62,8 @@ class JobManager:
         self._active_id: str | None = None
         self._lock = asyncio.Lock()
         self._tasks: set[asyncio.Task[None]] = set()
+        self._job_tasks: dict[str, asyncio.Task[None]] = {}
+        self._cancel_events: dict[str, threading.Event] = {}
         configured_estimate = model_estimated_seconds or float(
             os.getenv("MODEL_ESTIMATED_SECONDS", "300")
         )
@@ -71,6 +78,8 @@ class JobManager:
         video_path: Path,
         sop: SOPDefinition,
         model_name: str | None = None,
+        *,
+        force_reanalyze: bool = False,
     ) -> AnalysisJob:
         selected_model = model_name or os.getenv("MODEL_NAME", "qwen3-vl:4b-instruct")
         async with self._lock:
@@ -89,10 +98,21 @@ class JobManager:
             )
             self._jobs[analysis_id] = job
             self._active_id = analysis_id
+            cancel_event = threading.Event()
+            self._cancel_events[analysis_id] = cancel_event
             task = asyncio.create_task(
-                self._run(analysis_id, video_path, sop, selected_model)
+                self._run(
+                    analysis_id,
+                    job,
+                    video_path,
+                    sop,
+                    selected_model,
+                    cancel_event,
+                    force_reanalyze=force_reanalyze,
+                )
             )
             self._tasks.add(task)
+            self._job_tasks[analysis_id] = task
             task.add_done_callback(self._tasks.discard)
             return job.model_copy(deep=True)
 
@@ -101,6 +121,21 @@ class JobManager:
             self._purge_expired()
             job = self._jobs.get(analysis_id)
             return job.model_copy(deep=True) if job else None
+
+    async def cancel(self, analysis_id: str) -> bool:
+        """Forget a job immediately and stop its worker at the next safe checkpoint."""
+        async with self._lock:
+            job = self._jobs.get(analysis_id)
+            cancel_event = self._cancel_events.get(analysis_id)
+            if job is None or cancel_event is None:
+                return False
+            if job.status not in {JobStatus.QUEUED, JobStatus.ANALYZING}:
+                return False
+            cancel_event.set()
+            self._jobs.pop(analysis_id, None)
+            if self._active_id == analysis_id:
+                self._active_id = None
+            return True
 
     def _active_job_exists(self) -> bool:
         if self._active_id is None:
@@ -125,6 +160,11 @@ class JobManager:
                 digest.update(chunk)
         digest.update(sop.model_dump_json().encode("utf-8"))
         digest.update(model_name.encode("utf-8"))
+        digest.update(
+            os.getenv("ANALYSIS_PIPELINE_VERSION", "confusable-recheck-v2").encode(
+                "utf-8"
+            )
+        )
         return digest.hexdigest()
 
     def _get_cached_result(self, cache_key: str) -> AnalysisResult | None:
@@ -154,11 +194,14 @@ class JobManager:
     async def _run(
         self,
         analysis_id: str,
+        job: AnalysisJob,
         video_path: Path,
         sop: SOPDefinition,
         model_name: str,
+        cancel_event: threading.Event,
+        *,
+        force_reanalyze: bool,
     ) -> None:
-        job = self._jobs[analysis_id]
         job.status = JobStatus.ANALYZING
         loop = asyncio.get_running_loop()
 
@@ -168,6 +211,8 @@ class JobManager:
             message: str,
             is_estimated: bool,
         ) -> None:
+            if cancel_event.is_set():
+                raise AnalysisCancelled
             loop.call_soon_threadsafe(
                 self._apply_progress,
                 analysis_id,
@@ -186,7 +231,9 @@ class JobManager:
                 sop,
                 model_name,
             )
-            cached_result = self._get_cached_result(cache_key)
+            if cancel_event.is_set():
+                raise AnalysisCancelled
+            cached_result = None if force_reanalyze else self._get_cached_result(cache_key)
             if cached_result is not None:
                 job.cache_hit = True
                 job.result = cached_result
@@ -211,6 +258,8 @@ class JobManager:
                     self._advance_estimated_progress(analysis_id, analysis_task)
                 )
                 job.result = await analysis_task
+                if cancel_event.is_set():
+                    raise AnalysisCancelled
                 self._store_cached_result(cache_key, job.result)
                 self._apply_progress(
                     analysis_id,
@@ -220,6 +269,8 @@ class JobManager:
                     False,
                 )
             terminal_status = JobStatus.SUCCEEDED
+        except AnalysisCancelled:
+            pass
         except (VideoValidationError, ModelServiceError) as exc:
             job.error = str(exc)
             self._mark_failed(job)
@@ -237,6 +288,8 @@ class JobManager:
             async with self._lock:
                 if self._active_id == analysis_id:
                     self._active_id = None
+                self._cancel_events.pop(analysis_id, None)
+                self._job_tasks.pop(analysis_id, None)
 
     def _apply_progress(
         self,

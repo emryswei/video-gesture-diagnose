@@ -10,6 +10,7 @@ A single-user demo that audits a 15–60 second video against the Hong Kong CHP 
 - Procedure duration validation against the Hong Kong CHP minimum of 20 seconds
 - Local browser playback with clickable timestamp evidence
 - Synchronized 21-point hand skeletons, fingertip trails, and optional hand ROI
+- Palm-width-normalized motion, rotation, and repetition evidence for each model window
 - Permanent local result cache for identical video, SOP, and model combinations
 - No source-video persistence; server temporary files are deleted after analysis
 
@@ -41,6 +42,13 @@ uses action boundaries instead of the edges of broad VLM windows. If
 the landmarker is unavailable, analysis continues with a warning and VLM-only
 output.
 
+The same dense landmarks are tracked across frames and normalized by palm width.
+Each Qwen window receives a compact summary of hand visibility, two-hand distance,
+motion speed, back-and-forth repetitions, and rotational cycles. The trajectory is
+supporting evidence rather than a step label: it can reject a clearly visible but
+static false positive, while the video and SOP pose remain responsible for identity.
+V1 reports estimated repetitions but does not use them as a compliance threshold.
+
 `start_demo.ps1` closes the Ollama tray app and stale model runners, then restarts
 Ollama with the `cpu_avx2` runner. GPU inference is disabled because the Vulkan
 backend caused system-level black screens on the current AMD GPU. The application
@@ -64,9 +72,13 @@ sampling and non-overlapping 2-frame inference windows. MediaPipe and visual
 transition refinement remain enabled for gesture and timestamp accuracy. The 4B
 model remains an optional, slower fallback.
 
-Fast Demo mode disables extra VLM candidate rechecks by default, keeping the first
-analysis to 12 model calls. Set `MODEL_TARGETED_RECHECKS=true` for a slower,
-higher-redundancy pass. MediaPipe evidence collection remains enabled in both modes.
+Fast Demo mode keeps 12 baseline VLM windows. When fingertips are missing but a
+window was confused with finger backs or wrists, it rechecks up to three candidates
+with four denser frames and stops after the first confirmation. Set
+`MODEL_TARGETED_RECHECKS=true` for the slower, broader palm/dorsum/interlaced/backs
+candidate pass. MediaPipe evidence collection remains enabled in both modes.
+`ANALYSIS_PIPELINE_VERSION` participates in the persistent cache key, so changing
+the analysis algorithm can invalidate older results without deleting source videos.
 
 To run the 4B fallback explicitly:
 
@@ -102,6 +114,14 @@ curl.exe http://127.0.0.1:8000/api/analyses/ANALYSIS_ID
 ```
 
 Only one job may be `queued` or `analyzing`. A concurrent create request returns HTTP 409. Job IDs remain available in memory for 30 minutes, while reusable results are stored permanently under `.cache/analysis-results`; expired or server-lost IDs return HTTP 410. Cached jobs return `cache_hit: true`. Source videos are never stored in the cache.
+
+Set the multipart field `force_reanalyze=true`, or use the result page's
+**Re-analyze** button, to bypass a saved result. A successful fresh run replaces
+the cached result for the same video, SOP, model, and pipeline version.
+
+Refreshing or leaving the page sends a cancellation request for the active job.
+The server immediately removes that job and releases the single-analysis lock;
+the worker stops at its next safe checkpoint and does not save a partial result.
 
 ## Tests
 

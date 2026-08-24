@@ -14,6 +14,7 @@ from .models import (
     SOPDefinition,
     StepStatus,
 )
+from .trajectory import window_key
 from .video import SampledFrame
 
 
@@ -92,6 +93,11 @@ When MediaPipe support is supplied, high finger extension with wide tip spread c
 backs_of_fingers; lower extension with compact tip spread supports bent fingers. MediaPipe
 may detect only one hand during overlap, so use it to check finger geometry, not step identity.
 
+When trajectory support is supplied, use its normalized motion pattern, speed, and estimated
+repetitions to verify that rubbing is actually visible. Trajectory evidence must not determine
+step identity by itself, and estimated repetitions are supporting evidence rather than a V1
+pass/fail threshold.
+
 For a selected step, passed means the characteristic action is clearly visible. Failed is
 only for a clearly attempted but visibly incorrect action. Use uncertain when the action,
 side, or motion cannot be distinguished. start_sec and end_sec must be within the supplied
@@ -102,6 +108,46 @@ Required JSON shape:
 {{
   "step_id": "one configured id or null",
   "status": "passed|failed|uncertain",
+  "confidence": 0.0,
+  "start_sec": 0.0,
+  "end_sec": 0.0,
+  "observation": "brief visible evidence in English"
+}}"""
+
+
+def build_targeted_segment_prompt(
+    sop: SOPDefinition,
+    target_step_ids: tuple[str, ...],
+) -> str:
+    definitions = {step.id: step for step in sop.steps}
+    unknown = set(target_step_ids) - definitions.keys()
+    if unknown or len(target_step_ids) < 2:
+        raise ValueError("Targeted analysis requires at least two configured step IDs")
+    steps = [
+        {
+            "step_id": definitions[step_id].id,
+            "label": definitions[step_id].label,
+            "instruction": definitions[step_id].instruction,
+            "pose_signature": definitions[step_id].pose_signature.model_dump(
+                exclude_none=True
+            ),
+        }
+        for step_id in target_step_ids
+    ]
+    allowed_ids = " or ".join(json.dumps(step_id) for step_id in target_step_ids)
+    return f"""Resolve one ambiguous hand-rubbing window using only these candidates:
+{json.dumps({'steps': steps}, indent=2)}
+
+Compare the hand contact target, finger geometry, and motion across every chronological
+frame. Ignore on-screen subtitles and labels; judge the hands themselves. Return step_id
+as exactly {allowed_ids}, or null when neither action is clearly visible. Never return a number,
+label, ordinal, or any other step ID.
+
+For a selected step, timestamps must stay within the supplied frame timestamps and cover
+only visible evidence. Return JSON only in this exact shape:
+{{
+  "step_id": "exact candidate id or null",
+  "status": "passed|uncertain",
   "confidence": 0.0,
   "start_sec": 0.0,
   "end_sec": 0.0,
@@ -139,20 +185,32 @@ class OpenAICompatibleVLM:
         if self.segment_max_tokens <= 0:
             raise ValueError("MODEL_SEGMENT_MAX_TOKENS must be greater than zero")
         self._frame_evidence: dict[float, str] = {}
+        self._window_evidence: dict[tuple[float, float], str] = {}
 
     def set_frame_evidence(self, evidence: dict[float, str]) -> None:
         self._frame_evidence = {
             round(timestamp, 3): text for timestamp, text in evidence.items()
         }
 
-    def _request(
+    def set_window_evidence(
+        self,
+        evidence: dict[tuple[float, float], str],
+    ) -> None:
+        self._window_evidence.update(evidence)
+
+    def _build_content(
         self,
         frames: list[SampledFrame],
         prompt: str,
-        *,
-        max_tokens: int,
-    ) -> dict[str, Any]:
+    ) -> list[dict[str, Any]]:
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+        if frames:
+            key = window_key(
+                min(frame.timestamp_sec for frame in frames),
+                max(frame.timestamp_sec for frame in frames),
+            )
+            if trajectory_text := self._window_evidence.get(key):
+                content.append({"type": "text", "text": trajectory_text})
         for index, frame in enumerate(frames, start=1):
             evidence_text = self._frame_evidence.get(round(frame.timestamp_sec, 3))
             content.append(
@@ -171,6 +229,16 @@ class OpenAICompatibleVLM:
                     "image_url": {"url": f"data:image/jpeg;base64,{encoded}"},
                 }
             )
+        return content
+
+    def _request(
+        self,
+        frames: list[SampledFrame],
+        prompt: str,
+        *,
+        max_tokens: int,
+    ) -> dict[str, Any]:
+        content = self._build_content(frames, prompt)
 
         headers = {"Content-Type": "application/json"}
         if self.api_key:
@@ -245,6 +313,45 @@ class OpenAICompatibleVLM:
                         f"{result.observation} The segment did not include a complete "
                         "evidence timestamp range."
                     ),
+                }
+            )
+        window_start = min(frame.timestamp_sec for frame in frames)
+        window_end = max(frame.timestamp_sec for frame in frames)
+        return result.model_copy(
+            update={
+                "start_sec": max(window_start, min(result.start_sec, window_end)),
+                "end_sec": max(window_start, min(result.end_sec, window_end)),
+            }
+        )
+
+    def analyze_targeted_segment(
+        self,
+        frames: list[SampledFrame],
+        sop: SOPDefinition,
+        target_step_ids: tuple[str, ...],
+    ) -> ModelSegmentAnalysis:
+        result = ModelSegmentAnalysis.model_validate(
+            self._request(
+                frames,
+                build_targeted_segment_prompt(sop, target_step_ids),
+                max_tokens=self.segment_max_tokens,
+            )
+        )
+        if result.step_id not in set(target_step_ids):
+            return result.model_copy(
+                update={
+                    "step_id": None,
+                    "status": StepStatus.UNCERTAIN,
+                    "start_sec": None,
+                    "end_sec": None,
+                }
+            )
+        if result.start_sec is None or result.end_sec is None:
+            return result.model_copy(
+                update={
+                    "status": StepStatus.UNCERTAIN,
+                    "start_sec": None,
+                    "end_sec": None,
                 }
             )
         window_start = min(frame.timestamp_sec for frame in frames)

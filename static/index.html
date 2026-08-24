@@ -37,6 +37,8 @@
     select { width: 100%; min-height: 48px; padding: 0 38px 0 12px; border: 1px solid #98a6b6; border-radius: 10px; background: white; color: var(--ink); }
     .primary { min-height: 48px; padding: 0 21px; border: 0; border-radius: 10px; background: var(--blue); color: white; font-weight: 750; cursor: pointer; }
     .primary:disabled { cursor: wait; opacity: .55; }
+    .secondary { min-height: 38px; padding: 0 14px; border: 1px solid #98a6b6; border-radius: 9px; background: white; color: var(--ink); font-weight: 750; cursor: pointer; }
+    .secondary:disabled { cursor: wait; opacity: .55; }
     .notice { margin: 13px 0 0; font-size: 14px; color: var(--muted); }
     .error { margin: 14px 0 0; padding: 12px 14px; border-radius: 9px; background: var(--failed-bg); color: var(--failed); white-space: pre-wrap; }
     .analysis-progress { margin-top: 16px; padding: 16px; border: 1px solid #bdd3f3; border-radius: 12px; background: #f5f9ff; }
@@ -72,6 +74,7 @@
     [hidden] { display: none !important; }
     .result-header { display: flex; justify-content: space-between; gap: 18px; align-items: start; }
     .result-header h2 { margin-bottom: 5px; }
+    .result-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; align-items: center; }
     .badge { display: inline-flex; gap: 6px; align-items: center; width: fit-content; padding: 6px 10px; border-radius: 999px; font-size: 13px; font-weight: 800; white-space: nowrap; }
     .passed { color: var(--passed); background: var(--passed-bg); }
     .failed { color: var(--failed); background: var(--failed-bg); }
@@ -125,6 +128,7 @@
       .progress-heading { align-items: stretch; flex-direction: column; }
       .progress-indicators { justify-content: space-between; }
       .result-header { align-items: stretch; flex-direction: column; }
+      .result-actions { justify-content: space-between; }
       .step-list { margin-top: 0; }
       .step-row { grid-template-columns: 30px 1fr; }
       .step-status { grid-column: 2; justify-self: start; }
@@ -178,7 +182,10 @@
           <h2 id="result-title">Hong Kong CHP Hand-rub Analysis</h2>
           <p id="file-summary" class="muted"></p>
         </div>
-        <span id="overall-status" class="badge"></span>
+        <div class="result-actions">
+          <span id="overall-status" class="badge"></span>
+          <button id="reanalyze-button" class="secondary" type="button">Re-analyze</button>
+        </div>
       </div>
       <div class="summary-grid">
         <div class="metric">Steps passed<strong id="passed-metric"></strong></div>
@@ -221,6 +228,7 @@
     const fileInput = document.querySelector('#video-file');
     const modelSelect = document.querySelector('#model-select');
     const submitButton = document.querySelector('#submit-button');
+    const reanalyzeButton = document.querySelector('#reanalyze-button');
     const progress = document.querySelector('#progress');
     const progressStage = document.querySelector('#progress-stage');
     const progressPercent = document.querySelector('#progress-percent');
@@ -248,6 +256,7 @@
     let analysisTimerId = null;
     let analysisWasCached = false;
     let overlayAnimationId = null;
+    let activeAnalysisId = null;
 
     const HAND_CONNECTIONS = [
       [0, 1], [1, 2], [2, 3], [3, 4],
@@ -491,6 +500,7 @@
       selectedFile = fileInput.files[0] ?? null;
       releaseSourceUrl();
       results.hidden = true;
+      reanalyzeButton.disabled = true;
       progress.hidden = true;
       analysisResult = null;
       drawLandmarkOverlay();
@@ -502,7 +512,28 @@
       }
     });
 
+    function cancelAnalysisOnPageExit() {
+      if (!activeAnalysisId) return;
+      const analysisId = activeAnalysisId;
+      activeAnalysisId = null;
+      navigator.sendBeacon(`/api/analyses/${encodeURIComponent(analysisId)}/cancel`);
+    }
+
+    async function cancelActiveAnalysis() {
+      if (!activeAnalysisId) return;
+      const analysisId = activeAnalysisId;
+      activeAnalysisId = null;
+      try {
+        await fetch(`/api/analyses/${encodeURIComponent(analysisId)}/cancel`, {
+          method: 'POST'
+        });
+      } catch (_) {
+        // The original error remains more useful to the user.
+      }
+    }
+
     window.addEventListener('beforeunload', releaseSourceUrl);
+    window.addEventListener('pagehide', cancelAnalysisOnPageExit);
 
     async function loadModels() {
       try {
@@ -530,12 +561,12 @@
       }
     }
 
-    form.addEventListener('submit', async (event) => {
-      event.preventDefault();
+    async function submitAnalysis(forceReanalyze = false) {
       if (!selectedFile || !modelSelect.value) return;
       submitButton.disabled = true;
+      reanalyzeButton.disabled = true;
       errorBox.hidden = true;
-      results.hidden = true;
+      if (!forceReanalyze) results.hidden = true;
       analysisWasCached = false;
       displayedProgress = 0;
       progressFill.style.width = '0%';
@@ -546,10 +577,12 @@
         body.append('video', selectedFile);
         body.append('sop_id', 'hk_chp_handrub');
         body.append('model_name', modelSelect.value);
+        body.append('force_reanalyze', String(forceReanalyze));
         selectedModelLabel = modelSelect.options[modelSelect.selectedIndex].text;
         const response = await fetch('/api/analyses', { method: 'POST', body });
         const payload = await response.json();
         if (!response.ok) throw new Error(payload.message || 'The analysis could not be created.');
+        activeAnalysisId = payload.analysis_id;
         showProgress(
           payload.progress_percent ?? 5,
           payload.progress_message || 'Video uploaded; waiting to start analysis.',
@@ -557,9 +590,20 @@
         );
         await pollAnalysis(payload.analysis_id);
       } catch (error) {
+        await cancelActiveAnalysis();
         showError(error.message);
         submitButton.disabled = !modelSelect.value;
+        reanalyzeButton.disabled = !analysisResult || !modelSelect.value;
       }
+    }
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      await submitAnalysis(false);
+    });
+
+    reanalyzeButton.addEventListener('click', async () => {
+      await submitAnalysis(true);
     });
 
     async function pollAnalysis(analysisId) {
@@ -572,8 +616,10 @@
         } else if (payload.status === 'analyzing') {
           showProgress(payload.progress_percent, payload.progress_message, payload.progress_is_estimated);
         } else if (payload.status === 'failed') {
+          activeAnalysisId = null;
           throw new Error(payload.error || 'Analysis failed. Please try again.');
         } else if (payload.status === 'succeeded') {
+          activeAnalysisId = null;
           stopAnalysisTimer();
           analysisWasCached = payload.cache_hit === true;
           showProgress(100, payload.progress_message || 'Analysis complete.', false);
@@ -581,6 +627,7 @@
           analysisResult = payload.result;
           renderResult(analysisResult);
           submitButton.disabled = !modelSelect.value;
+          reanalyzeButton.disabled = !modelSelect.value;
           return;
         }
         await new Promise(resolve => setTimeout(resolve, 1500));

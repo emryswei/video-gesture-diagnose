@@ -23,6 +23,24 @@ def test_subsecond_cached_analysis_has_a_readable_duration():
     assert "milliseconds < 1000 ? '<1 s'" in html
 
 
+def test_result_can_be_reanalyzed_without_using_cache():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+
+    assert 'id="reanalyze-button"' in html
+    assert "body.append('force_reanalyze', String(forceReanalyze));" in html
+    assert "submitAnalysis(true)" in html
+
+
+def test_page_refresh_cancels_and_destroys_active_analysis():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+
+    assert "let activeAnalysisId = null;" in html
+    assert "activeAnalysisId = payload.analysis_id;" in html
+    assert "window.addEventListener('pagehide', cancelAnalysisOnPageExit);" in html
+    assert "navigator.sendBeacon" in html
+    assert "/cancel`" in html
+
+
 def test_video_player_includes_landmark_overlay_controls():
     html = INDEX_HTML.read_text(encoding="utf-8")
 
